@@ -18,12 +18,12 @@ const {
 const RAW_SHEET_NAME = 'Raw_iStep';
 const SUMMARY_SHEET_NAME = 'Summary';
 
+const fromDrive = process.argv.includes('--from-drive');
+const { ISTEP_DRIVE_FILE_ID } = process.env;
 for (const [key, value] of Object.entries({
-  ISTEP_LOGIN_URL,
-  ISTEP_REPORT_URL,
-  ISTEP_FILES_URL,
-  ISTEP_USERNAME,
-  ISTEP_PASSWORD,
+  ...(fromDrive ? { ISTEP_DRIVE_FILE_ID } : {
+    ISTEP_LOGIN_URL, ISTEP_REPORT_URL, ISTEP_FILES_URL, ISTEP_USERNAME, ISTEP_PASSWORD
+  }),
   GOOGLE_SHEET_ID,
   GOOGLE_SERVICE_ACCOUNT_JSON
 })) {
@@ -220,10 +220,87 @@ function getMtdRangeForIstep() {
   };
 }
 
+// Observe access challenges. Never interact with the verification widget or replay a POST.
+class VerificationRequired extends Error {
+  constructor(stage, ray) {
+    super(`Cloudflare verification blocked ${stage}.${ray ? ' Ray ID ' + ray + '.' : ''} No Google Sheets changes were made. Ask the iStep administrator for approved automated report access.`);
+  }
+}
+
+const verification = new WeakMap();
+
+function monitorVerification(page) {
+  const origins = new Set([ISTEP_LOGIN_URL, ISTEP_REPORT_URL, ISTEP_FILES_URL]
+    .filter(Boolean).map(url => new URL(url).origin));
+  const state = { documentBlocked: false, requestBlocked: false, ray: '' };
+  verification.set(page, state);
+  page.on('response', response => {
+    const request = response.request();
+    const type = request.resourceType();
+    if (!['document', 'xhr', 'fetch'].includes(type)) return;
+    if (request.serviceWorker()) return;
+    // Some navigation requests arrive before the browser attaches a frame.
+    try {
+      if (request.frame() !== page.mainFrame()) return;
+    } catch {
+      return;
+    }
+    const headers = response.headers();
+    const challenged = headers['cf-mitigated'] === 'challenge';
+    if (type === 'document') {
+      if (response.status() >= 300 && response.status() < 400) return;
+      state.documentBlocked = challenged;
+    } else {
+      if (!challenged || !origins.has(new URL(response.url()).origin)) return;
+      // A challenged API response means the action may not have completed.
+      state.requestBlocked = true;
+    }
+    if (challenged) state.ray = (headers['cf-ray'] || '').match(/^[0-9a-f]{12,32}/i)?.[0] || '';
+  });
+}
+
+async function waitForAccess(page, stage, timeout = 60000) {
+  const state = verification.get(page);
+  const deadline = Date.now() + timeout;
+  let waiting = false;
+  while (true) {
+    if (state.requestBlocked) throw new VerificationRequired(stage, state.ray);
+    if (page.isClosed()) throw new Error(`Browser closed during ${stage}.`);
+    const text = await page.locator('body').innerText({ timeout: 1500 }).catch(() => null);
+    const blocked = state.documentBlocked ||
+      /performing security verification|verifies you are not a bot|verify (?:that )?you are human|checking your browser before accessing/i.test(text?.slice(0, 1200) || '');
+    if (text !== null && !blocked && !state.requestBlocked) {
+      if (waiting) console.log('Verification cleared. Continuing.');
+      return;
+    }
+    if (Date.now() >= deadline || state.requestBlocked) {
+      if (!blocked && !waiting && !state.requestBlocked) throw new Error(`Page unavailable during ${stage}.`);
+      throw new VerificationRequired(stage, state.ray);
+    }
+    if (blocked && !waiting) {
+      waiting = true;
+      console.log(`Verification detected during ${stage}. Waiting up to ${timeout / 1000}s for access.`);
+    }
+    await page.waitForTimeout(1000);
+  }
+}
+
+async function openIstep(page, url, stage) {
+  const options = { waitUntil: 'domcontentloaded', timeout: 60000 };
+  if (url) await page.goto(url, options);
+  else await page.reload(options);
+  await waitForAccess(page, stage);
+  await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+  await waitForAccess(page, stage);
+}
+
 async function login(page) {
   console.log('Opening iStep login page...');
-  await page.goto(ISTEP_LOGIN_URL, { waitUntil: 'networkidle' });
+  await openIstep(page, ISTEP_LOGIN_URL, 'login');
 
+  await page.locator('input[type="password"]:visible, input[name="password"]:visible')
+    .first().waitFor({ state: 'visible', timeout: 20000 });
+  await waitForAccess(page, 'login form');
   console.log('Filling login form...');
 
   const usernameSelectors = [
@@ -283,6 +360,10 @@ async function login(page) {
   await page.waitForTimeout(5000);
   await page.waitForLoadState('networkidle').catch(() => {});
 
+  await waitForAccess(page, 'login submission');
+  if (await page.locator('input[type="password"]:visible').count()) {
+    throw new Error('iStep still shows the login form after submission.');
+  }
   console.log('Login completed.');
 }
 
@@ -392,9 +473,10 @@ async function setMtdDateRange(page) {
 
 async function selectReportAndExport(page) {
   console.log('Opening report page...');
-  await page.goto(ISTEP_REPORT_URL, { waitUntil: 'networkidle' });
+  await openIstep(page, ISTEP_REPORT_URL, 'report');
   await page.waitForTimeout(4000);
 
+  await waitForAccess(page, 'report selection');
   console.log('Selecting Evaluation...');
 
   const evaluationRadio = page.locator('input[type="radio"]').first();
@@ -459,13 +541,16 @@ async function selectReportAndExport(page) {
   }
 
   if (!selected) {
+    await waitForAccess(page, 'report selection');
     console.log('Could not auto-select Overall Evaluation Tickets. Continuing anyway...');
   }
 
   await page.waitForTimeout(1500);
 
+  await waitForAccess(page, 'report configuration');
   await setMtdDateRange(page);
 
+  await waitForAccess(page, 'date selection');
   console.log('Clicking Apply...');
 
   const clickedApply = await clickFirstAvailable(
@@ -484,6 +569,7 @@ async function selectReportAndExport(page) {
   await page.waitForTimeout(10000);
   await page.waitForLoadState('networkidle').catch(() => {});
 
+  await waitForAccess(page, 'report generation');
   console.log('Clicking Export...');
 
   const exportClickedAt = new Date();
@@ -503,12 +589,13 @@ async function selectReportAndExport(page) {
   console.log(`Export clicked at ${exportClickedAt.toISOString()}. Waiting for file to generate...`);
   await page.waitForTimeout(20000);
 
+  await waitForAccess(page, 'export request');
   return exportClickedAt;
 }
 
 async function downloadLatestExport(page, expectedExportName, exportClickedAt) {
   console.log('Opening File Management...');
-  await page.goto(ISTEP_FILES_URL, { waitUntil: 'networkidle' });
+  await openIstep(page, ISTEP_FILES_URL, 'file management');
 
   console.log(`Waiting for exact export file: ${expectedExportName}`);
 
@@ -519,6 +606,7 @@ async function downloadLatestExport(page, expectedExportName, exportClickedAt) {
 
     await page.waitForTimeout(4000);
 
+    await waitForAccess(page, 'file listing');
     const rows = page.locator('table tbody tr');
     const count = await rows.count();
 
@@ -535,7 +623,7 @@ async function downloadLatestExport(page, expectedExportName, exportClickedAt) {
 
       const fileTime = parseIstepFileTime(rowText);
 
-      console.log(`Found matching name row: ${rowText}`);
+      console.log('Found a matching export name.');
       console.log(`Parsed file time: ${fileTime ? fileTime.toISOString() : 'unknown'}`);
 
       const bufferMs = 2 * 60 * 1000;
@@ -566,10 +654,10 @@ async function downloadLatestExport(page, expectedExportName, exportClickedAt) {
 
       for (const candidate of downloadCandidates) {
         if (await candidate.count()) {
-          const downloadPromise = page.waitForEvent('download', { timeout: 60000 });
-          await candidate.click({ force: true });
-
-          const download = await downloadPromise;
+          const [download] = await Promise.all([
+            page.waitForEvent('download', { timeout: 60000 }),
+            candidate.click({ force: true })
+          ]);
           const path = './istep-export.xlsx';
 
           await download.saveAs(path);
@@ -583,7 +671,7 @@ async function downloadLatestExport(page, expectedExportName, exportClickedAt) {
     }
 
     console.log('Correct export is not ready yet. Refreshing File Management...');
-    await page.reload({ waitUntil: 'networkidle' }).catch(() => {});
+    await openIstep(page, null, 'file refresh');
     await page.waitForTimeout(16000);
   }
 
@@ -598,6 +686,9 @@ function parseExportFile(filePath) {
   }
 
   const fileBuffer = fs.readFileSync(filePath);
+  if (fileBuffer.length < 4 || fileBuffer.readUInt32LE(0) !== 0x04034b50) {
+    throw new Error('Expected an XLSX workbook. The download may be an HTML error page.');
+  }
   const workbook = XLSX.read(fileBuffer, { type: 'buffer', cellDates: false });
   const firstSheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[firstSheetName];
@@ -788,7 +879,7 @@ function buildSummary(rows) {
   ];
 }
 
-async function getSheetsClient() {
+function getGoogleAuth(scope) {
   let credentialsText = GOOGLE_SERVICE_ACCOUNT_JSON;
 
   if (!credentialsText.trim().startsWith('{')) {
@@ -797,10 +888,29 @@ async function getSheetsClient() {
 
   const credentials = JSON.parse(credentialsText);
 
-  const auth = new google.auth.GoogleAuth({
-    credentials,
-    scopes: ['https://www.googleapis.com/auth/spreadsheets']
-  });
+  return new google.auth.GoogleAuth({ credentials, scopes: [scope] });
+}
+
+// Optional manual workflow input. Only use an approved, private iStep export.
+async function downloadDriveExport() {
+  const auth = getGoogleAuth('https://www.googleapis.com/auth/drive.readonly');
+  const drive = google.drive({ version: 'v3', auth });
+  const params = { fileId: ISTEP_DRIVE_FILE_ID, supportsAllDrives: true };
+  const expected = getMtdRangeForIstep().expectedExportName;
+  const { data: file } = await drive.files.get({ ...params, fields: 'name,trashed,version' });
+  if (file.trashed || file.name !== expected) {
+    throw new Error(`Select today's month-to-date Excel export named ${expected}`);
+  }
+  const { data } = await drive.files.get({ ...params, alt: 'media' }, { responseType: 'arraybuffer' });
+  const { data: check } = await drive.files.get({ ...params, fields: 'version' });
+  if (file.version !== check.version) throw new Error('Drive file changed during download. Try again.');
+  const path = './istep-export.xlsx';
+  fs.writeFileSync(path, Buffer.from(data), { mode: 0o600 });
+  return path;
+}
+
+async function getSheetsClient() {
+  const auth = getGoogleAuth('https://www.googleapis.com/auth/spreadsheets');
 
   return google.sheets({ version: 'v4', auth });
 }
@@ -879,7 +989,9 @@ async function updateGoogleSheet(rows) {
     spreadsheetId: GOOGLE_SHEET_ID,
     range: `${RAW_SHEET_NAME}!A1`,
     valueInputOption: 'USER_ENTERED',
-    requestBody: { values: rawValues }
+    requestBody: { values: rawValues.map(row => row.map(value =>
+      typeof value === 'string' && value.startsWith('=') ? "'" + value : value
+    )) }
   });
 
   await sheets.spreadsheets.values.clear({
@@ -897,7 +1009,7 @@ async function updateGoogleSheet(rows) {
   console.log(`Updated Raw_iStep and Summary with ${rows.length} tickets.`);
 }
 
-async function main() {
+async function downloadFromIstep() {
   const browser = await chromium.launch({
     headless: true
   });
@@ -911,6 +1023,7 @@ async function main() {
   });
 
   try {
+    monitorVerification(page);
     await login(page);
 
     const exportClickedAt = await selectReportAndExport(page);
@@ -919,25 +1032,45 @@ async function main() {
     console.log(`Expected export name for this run: ${expectedExportName}`);
 
     const filePath = await downloadLatestExport(page, expectedExportName, exportClickedAt);
-    const rows = parseExportFile(filePath);
-
-    if (!rows.length) {
-      throw new Error('No rows after parsing export.');
-    }
-
-    await updateGoogleSheet(rows);
+    await waitForAccess(page, 'download');
+    return filePath;
   } catch (error) {
-    console.error('Bot failed:', error.message);
-
-    await page.screenshot({
-      path: 'istep-error.png',
-      fullPage: true
-    }).catch(() => {});
-
+    // Surface a challenge even when Playwright timed out waiting for a selector/download.
+    if (!(error instanceof VerificationRequired) && verification.has(page) && !page.isClosed()) {
+      await waitForAccess(page, 'iStep request', 0).catch(reason => {
+        if (reason instanceof VerificationRequired) throw reason;
+      });
+    }
     throw error;
   } finally {
     await browser.close();
   }
 }
 
-main();
+async function main() {
+  const filePath = fromDrive ? await downloadDriveExport() : await downloadFromIstep();
+  const rows = parseExportFile(filePath);
+  if (!rows.length) throw new Error('No rows after parsing export.');
+  if (fromDrive) {
+    const now = new Date();
+    const inMonth = rows.some(({ dateObj: date }) => date &&
+      date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() &&
+      date.getDate() <= now.getDate());
+    if (!inMonth) throw new Error('No current month tickets found in the Drive export.');
+  }
+  await updateGoogleSheet(rows);
+}
+
+main().catch(error => {
+  if (error instanceof VerificationRequired) {
+    console.error('::error title=iStep verification required::' + error.message);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+        '### iStep refresh blocked\n' + error.message +
+        '\n\nFor a manual refresh, use the Drive option with today’s approved Excel export.\n');
+    }
+  } else {
+    console.error('Bot failed:', error.message);
+  }
+  process.exitCode = 1;
+});
